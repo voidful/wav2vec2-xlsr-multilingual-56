@@ -32,6 +32,17 @@ class LocalTest(unittest.TestCase):
             writer.writerows(rows)
         return read_manifest(self.path)
 
+    def test_optional_language_filter_for_both_splits(self):
+        self.rows[0][1] = "en"
+        self.read(self.rows)
+        self.assertEqual(len(read_manifest(self.path, ["en", "zh-TW"])), 5)
+        with self.assertRaisesRegex(ValueError, "line 2: unexpected language 'en'"):
+            read_manifest(self.path, ["zh-TW"])
+        self.rows[-1][1] = "zh_TW"
+        self.assertEqual(self.read(self.rows)[-1]["language"], "zh_TW")
+        with self.assertRaisesRegex(ValueError, "line 6: unexpected language 'zh_TW'"):
+            read_manifest(self.path, ["en", "zh-TW"])
+
     def test_rates_filenames_and_downmix(self):
         records = self.read(self.rows)
         self.assertEqual(len(records), 5)

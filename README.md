@@ -15,10 +15,15 @@ All paths in the CSV are relative to the CSV itself.
 
 ```sh
 python -m pip install numpy scipy soundfile
-python prepare_local.py examples/clips.csv --check
+python prepare_local.py examples/clips.csv --check --languages en zh-TW
 ```
 
 Expect one training and one evaluation clip for each of `en` and `zh-TW`.
+Use `--languages` with either `--check` or `--output` to catch unexpected labels
+in either split, including spelling and case differences. Omit the flag to
+accept any nonempty label. This validates your CSV against your chosen
+labels. It cannot identify the spoken language or verify model coverage.
+
 The check decodes the audio, mixes channels to mono, resamples from each
 file's actual rate to 16 kHz and checks the CTC label length. It writes
 nothing. To try your own audio, start with a UTF-8 CSV like this.

@@ -11,7 +11,7 @@ import unicodedata
 from speech_audio import RATE, input_tensor, read_mono
 
 
-def read_manifest(path):
+def read_manifest(path, languages=None):
     records = []
     seen = {}
     with path.open(encoding="utf-8-sig", newline="") as stream:
@@ -23,6 +23,10 @@ def read_manifest(path):
             line = reader.line_num
             if None in row or any(not (row.get(k) or "").strip() for k in required):
                 raise ValueError(f"line {line}: missing value or extra fields (quote commas)")
+            language = row["language"].strip()
+            if languages is not None and language not in languages:
+                expected = ", ".join(sorted(languages))
+                raise ValueError(f"line {line}: unexpected language {language!r}, expected one of {expected}")
             split = row["split"].strip()
             if split not in {"train", "eval"}:
                 raise ValueError(f"line {line}: split must be train or eval")
@@ -43,7 +47,7 @@ def read_manifest(path):
             minimum = len(text) + sum(a == b for a, b in zip(text, text[1:]))
             if steps < minimum:
                 raise ValueError(f"line {line}: only {steps} CTC frames for at least {minimum} steps")
-            records.append(dict(source=source, language=row["language"].strip(), target_text=text,
+            records.append(dict(source=source, language=language, target_text=text,
                                 split=split, voice_len=len(audio), line=line))
     if not records:
         raise ValueError("manifest has no examples")
@@ -98,6 +102,8 @@ def export(records, tokens, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("csv", type=Path, help="UTF-8 CSV with path,language,sentence,split")
+    parser.add_argument("--languages", nargs="+", metavar="TAG",
+                        help="accept only these exact language labels in both train and eval")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--check", action="store_true", help="read and validate without writing files")
     action.add_argument("--output", type=Path, help="new folder for processor, tensors and Parquet")
@@ -105,7 +111,7 @@ def main():
     try:
         if args.output and args.output.exists():
             raise ValueError(f"{args.output} already exists, choose a new directory")
-        records = read_manifest(args.csv)
+        records = read_manifest(args.csv, args.languages)
         counts = Counter((row["split"], row["language"]) for row in records)
         for (split, language), count in sorted(counts.items()):
             print(split, language, count)
