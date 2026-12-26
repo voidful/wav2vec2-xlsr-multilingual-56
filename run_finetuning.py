@@ -13,7 +13,7 @@ from torch import nn
 from torch.cuda.amp import autocast
 import pandas as pd
 
-import datasets
+import inspect
 import transformers
 from transformers import (
     HfArgumentParser,
@@ -40,7 +40,10 @@ class Wav2Vec2ForCTC(Wav2Vec2PreTrainedModel):
         self.dropout = nn.Dropout(config.final_dropout)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size)
 
-        self.init_weights()
+        if hasattr(self, "post_init"):
+            self.post_init()
+        else:
+            self.init_weights()
 
     def freeze_feature_extractor(self):
         """
@@ -159,14 +162,13 @@ class DataCollatorCTCWithPadding:
             pad_to_multiple_of=self.pad_to_multiple_of,
             return_tensors="pt",
         )
-        with self.processor.as_target_processor():
-            labels_batch = self.processor.pad(
-                label_features,
-                padding=self.padding,
-                max_length=self.max_length_labels,
-                pad_to_multiple_of=self.pad_to_multiple_of_labels,
-                return_tensors="pt",
-            )
+        labels_batch = self.processor.tokenizer.pad(
+            label_features,
+            padding=self.padding,
+            max_length=self.max_length_labels,
+            pad_to_multiple_of=self.pad_to_multiple_of_labels,
+            return_tensors="pt",
+        )
 
         # replace padding with -100 to ignore loss correctly
         labels = labels_batch["input_ids"].masked_fill(labels_batch.attention_mask.ne(1), -100)
@@ -235,13 +237,26 @@ class CustomProgressBarCallback(transformers.trainer_callback.ProgressCallback):
 
 
 # solution from https://discuss.huggingface.co/t/spanish-asr-fine-tuning-wav2vec2/4586/6
-class GroupedLengthsTrainer(CTCTrainer):
+# New Trainer versions own mixed precision and gradient accumulation.
+MODERN_TRAINER = "processing_class" in inspect.signature(Trainer.__init__).parameters
+
+
+class GroupedLengthsTrainer(Trainer if MODERN_TRAINER else CTCTrainer):
     # length_field_name should possibly be part of TrainingArguments instead
     def __init__(self, train_seq_lengths: List[int], *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.train_seq_lengths = train_seq_lengths
 
-    def _get_train_sampler(self) -> Optional[torch.utils.data.sampler.Sampler]:
+    def _get_train_sampler(self, train_dataset=None) -> Optional[torch.utils.data.sampler.Sampler]:
+        if MODERN_TRAINER:
+            if (getattr(self.args, "train_sampling_strategy", None) == "group_by_length"
+                    or getattr(self.args, "group_by_length", False)):
+                return LengthGroupedSampler(
+                    batch_size=self.args.train_batch_size * self.args.gradient_accumulation_steps,
+                    lengths=self.train_seq_lengths,
+                )
+            return super()._get_train_sampler()
+
         if isinstance(self.train_dataset, torch.utils.data.IterableDataset) or not isinstance(
                 self.train_dataset, collections.abc.Sized
         ):
@@ -289,7 +304,7 @@ def main():
 
     # Detecting last checkpoint.
     last_checkpoint = None
-    if os.path.isdir(training_args.output_dir) and training_args.do_train and not training_args.overwrite_output_dir:
+    if os.path.isdir(training_args.output_dir) and training_args.do_train and not getattr(training_args, "overwrite_output_dir", False):
         last_checkpoint = get_last_checkpoint(training_args.output_dir)
         if last_checkpoint is None and len(os.listdir(training_args.output_dir)) > 0:
             raise ValueError(
@@ -320,8 +335,6 @@ def main():
         transformers.utils.logging.set_verbosity_info()
     logger.info("Training/evaluation parameters")
 
-    for pair in sorted(vars(training_args).items(), key=lambda kv: kv[0]):
-        print(pair)
 
     # Set seed before initializing model.
     set_seed(training_args.seed)
@@ -335,32 +348,21 @@ def main():
             self.split = split
             self.path = Path(f'./multi.{split}.parquet')
             df = pd.read_parquet(self.path)
-            df['labels'] = df.progress_apply(
-                lambda x: np.append(x['labels'], processor.tokenizer.pad_token_id) if len(x['labels']) > 0 and
-                                                                                      x['labels'][
-                                                                                          -1] != processor.tokenizer.pad_token_id else
-                x['labels'], axis=1)
-
-            self.labels = [x.tolist() for x in df['labels'].tolist()]
+            # CTC blank IDs must not be appended to the target sequence.
+            self.labels = [list(map(int, x)) for x in df['labels']]
             self.paths = df['path'].tolist()
-            self.max_input_length_quantile = .98
-            self.max_input_length = None
             if split == 'train':
                 self.input_seq_lengths = df['voice_len'].tolist()
-                self.max_input_length = torch.tensor(self.input_seq_lengths).float().quantile(
-                    self.max_input_length_quantile).int().item()
 
         def __len__(self):
             return len(self.paths)
 
         def __getitem__(self, idx):
             inputs = load_speech(self.paths[idx])
-            if self.split == 'train':
-                inputs = inputs[:self.max_input_length]
             label = self.labels[idx]
             return {'input_values': inputs, 'labels': label}
 
-    processor = Wav2Vec2Processor.from_pretrained(training_args.output_dir)
+    processor = Wav2Vec2Processor.from_pretrained(model_args.processor_name_or_path or training_args.output_dir)
 
     train_dataset = CustomWav2Vec2Dataset('train')
     eval_dataset = CustomWav2Vec2Dataset('eval')
@@ -373,7 +375,7 @@ def main():
         hidden_dropout=model_args.hidden_dropout,
         feat_proj_dropout=model_args.feat_proj_dropout,
         mask_time_prob=model_args.mask_time_prob,
-        gradient_checkpointing=model_args.gradient_checkpointing,
+        **({"gradient_checkpointing": model_args.gradient_checkpointing} if hasattr(model_args, "gradient_checkpointing") else {}),
         ctc_zero_infinity=True,
         layerdrop=model_args.layerdrop,
         ctc_loss_reduction="mean",
@@ -381,8 +383,6 @@ def main():
         vocab_size=len(processor.tokenizer),
     )
 
-    # Metric
-    wer_metric = datasets.load_metric("wer")
 
     def compute_metrics(pred):
         pred_logits = pred.predictions
@@ -394,9 +394,8 @@ def main():
         # we do not want to group tokens when computing the metrics
         label_str = processor.batch_decode(pred.label_ids, group_tokens=False)
 
-        wer = wer_metric.compute(predictions=pred_str, references=label_str)
-
-        return {"wer": wer}
+        from jiwer import wer
+        return {"wer": wer(label_str, pred_str)}
 
     if model_args.freeze_feature_extractor:
         model.freeze_feature_extractor()
@@ -413,7 +412,7 @@ def main():
         compute_metrics=compute_metrics,
         train_dataset=train_dataset if training_args.do_train else None,
         eval_dataset=eval_dataset if training_args.do_eval else None,
-        tokenizer=processor.feature_extractor,
+        **({"processing_class": processor} if MODERN_TRAINER else {"tokenizer": processor.feature_extractor}),
         train_seq_lengths=train_dataset.input_seq_lengths
     )
     trainer.remove_callback(transformers.trainer_callback.ProgressCallback)
@@ -421,20 +420,13 @@ def main():
 
     # Training
     if training_args.do_train:
-        if last_checkpoint is not None:
-            checkpoint = last_checkpoint
-        elif os.path.isdir(model_args.model_name_or_path):
-            checkpoint = model_args.model_name_or_path
-        else:
-            checkpoint = None
+        checkpoint = getattr(training_args, "resume_from_checkpoint", None) or last_checkpoint
         logger.info('Training...')
         train_result = trainer.train(resume_from_checkpoint=checkpoint)
         trainer.save_model()
 
-        # below is already done in prepare_dataset.py
-        # save the feature_extractor and the tokenizer
-        # if is_main_process(training_args.local_rank):
-        #     processor.save_pretrained(training_args.output_dir)
+        if trainer.is_world_process_zero():
+            processor.save_pretrained(training_args.output_dir)
 
         metrics = train_result.metrics
         max_train_samples = (

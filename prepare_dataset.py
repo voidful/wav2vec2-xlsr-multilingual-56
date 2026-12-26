@@ -4,7 +4,13 @@ import sys
 
 import asrp
 import torch
-import torchaudio
+import hashlib
+import inspect
+import pickle
+import warnings
+from tempfile import NamedTemporaryFile
+
+from speech_audio import input_tensor
 import pyarrow.parquet as pq
 
 import datasets
@@ -24,6 +30,7 @@ if len(sys.argv) == 2 and sys.argv[1].endswith(".json"):
 else:
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
 
+data_args.preprocessing_num_workers = data_args.preprocessing_num_workers or 1
 print(f'Using {data_args.preprocessing_num_workers} threads')
 torch.set_num_threads(data_args.preprocessing_num_workers)
 
@@ -42,9 +49,11 @@ for lang in asrp.langs:
                                         num_proc=data_args.preprocessing_num_workers)
         train_datasets.append(train_dataset)
         eval_datasets.append(eval_dataset)
-    except:
-        pass
+    except Exception as exc:
+        warnings.warn(f"Skipping {lang}: {type(exc).__name__}: {exc}")
 
+if not train_datasets:
+    raise RuntimeError("No language loaded. See the warnings above or use prepare_local.py.")
 train_dataset = datasets.concatenate_datasets(train_datasets)
 eval_dataset = datasets.concatenate_datasets(eval_datasets)
 
@@ -60,32 +69,31 @@ feature_extractor = Wav2Vec2FeatureExtractor(
 )
 processor = Wav2Vec2Processor(feature_extractor=feature_extractor, tokenizer=tokenizer)
 
-resampler = torchaudio.transforms.Resample(48_000, 16_000)
 resampled_data_dir = Path('./resample_file')
 resampled_data_dir.mkdir(exist_ok=True)
 
 
 def load_resample_save(f):
-    f = Path(f)
-    new_path = resampled_data_dir / f'{f.stem}_resampled16k.pt'
-    if not new_path.exists():
-        speech_array, sampling_rate = torchaudio.load(f)
-        speech_array_resampled = resampler(speech_array)
-        input_values = processor(speech_array_resampled, sampling_rate=16_000).input_values
-        input_values = torch.from_numpy(input_values).float().flatten()
-        torch.save(input_values, new_path)
-        file_len = len(input_values.squeeze().tolist())
-    else:
+    source = Path(f).resolve()
+    stat = source.stat()
+    key = f"{source}:{stat.st_size}:{stat.st_mtime_ns}".encode()
+    new_path = resampled_data_dir / (hashlib.sha256(key).hexdigest() + ".pt")
+    if new_path.exists() and "weights_only" in inspect.signature(torch.load).parameters:
         try:
-            file_len = len(torch.load(new_path).squeeze().tolist())
-        except:
-            speech_array, sampling_rate = torchaudio.load(f)
-            speech_array_resampled = resampler(speech_array)
-            input_values = processor(speech_array_resampled, sampling_rate=16_000).input_values
-            input_values = torch.from_numpy(input_values).float().flatten()
-            torch.save(input_values, new_path)
-            file_len = len(input_values.squeeze().tolist())
-    return str(new_path), file_len
+            cached = torch.load(new_path, map_location="cpu", weights_only=True)
+            if cached.ndim == 1 and cached.numel():
+                return str(new_path), cached.numel()
+        except (OSError, ValueError, RuntimeError, EOFError, AttributeError, pickle.UnpicklingError):
+            pass
+    values = input_tensor(source, processor)
+    with NamedTemporaryFile(dir=resampled_data_dir, delete=False) as tmp:
+        try:
+            torch.save(values, tmp)
+            tmp.flush()
+            os.replace(tmp.name, new_path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    return str(new_path), values.numel()
 
 
 print('load resample save')
@@ -113,8 +121,7 @@ eval_dataset = eval_dataset.map(
 
 
 def tokenize_targets(batch):
-    with processor.as_target_processor():
-        batch["labels"] = processor(batch["target_text"]).input_ids
+    batch["labels"] = processor.tokenizer(batch["target_text"]).input_ids
     return batch
 
 

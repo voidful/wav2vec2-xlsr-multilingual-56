@@ -1,0 +1,5 @@
+path,language,sentence,split
+en/train.flac,en,good morning,train
+en/eval.flac,en,morning,eval
+zh-TW/train.flac,zh-TW,早安你好,train
+zh-TW/eval.flac,zh-TW,你好,eval

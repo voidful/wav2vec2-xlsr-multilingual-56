@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from transformers import TrainingArguments
+
 
 def list_field(default=None, metadata=None):
     return field(default_factory=lambda: default, metadata=metadata)
@@ -14,6 +16,10 @@ class ModelArguments:
 
     model_name_or_path: str = field(
         metadata={"help": "Path to pretrained model or model identifier from huggingface.co/models"}
+    )
+    processor_name_or_path: Optional[str] = field(
+        default=None,
+        metadata={"help": "Directory containing the prepared processor. Defaults to output_dir."},
     )
     cache_dir: Optional[str] = field(
         default=None,
@@ -46,12 +52,9 @@ class ModelArguments:
                     "vectors will be masked along the time axis. This is only relevant if ``apply_spec_augment is True``."
         },
     )
-    gradient_checkpointing: Optional[bool] = field(
-        default=True,
-        metadata={
-            "help": "If True, use gradient checkpointing to save memory at the expense of slower backward pass."
-        },
-    )
+    # Recent versions already register this flag on TrainingArguments.
+    if "gradient_checkpointing" not in TrainingArguments.__dataclass_fields__:
+        gradient_checkpointing: bool = field(default=True)
     layerdrop: Optional[float] = field(default=0.0, metadata={"help": "The LayerDrop probability."})
 
 

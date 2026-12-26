@@ -7,6 +7,83 @@ When using this model, make sure that your speech input is sampled at 16kHz.
 
 For usage: [https://huggingface.co/voidful/wav2vec2-xlsr-multilingual-56](https://huggingface.co/voidful/wav2vec2-xlsr-multilingual-56)
 
+## Prepare two languages offline
+
+Start with [four short synthetic clips](examples/clips.csv) generated with eSpeak
+(`en-us` and `zh` voices). These fixtures exercise the data format only.
+All paths in the CSV are relative to the CSV itself.
+
+```sh
+python -m pip install numpy scipy soundfile
+python prepare_local.py examples/clips.csv --check
+```
+
+Expect one training and one evaluation clip for each of `en` and `zh-TW`.
+The check decodes the audio, mixes channels to mono, resamples from each
+file's actual rate to 16 kHz and checks the CTC label length. It writes
+nothing. To try your own audio, start with a UTF-8 CSV like this.
+
+```csv
+path,language,sentence,split
+en/train.flac,en,good morning,train
+en/eval.flac,en,morning,eval
+zh-TW/train.flac,zh-TW,早安你好,train
+zh-TW/eval.flac,zh-TW,你好,eval
+```
+
+Supply normalized transcripts. The local command applies Unicode NFC and
+collapses whitespace. Apply any language-specific ASRP rules yourself before
+export. Keep speakers separate across splits. The check rejects identical
+decoded audio, including copies at other paths. It cannot identify speakers.
+A training-only CSV is fine for `--check`. Export requires both splits.
+
+```sh
+python -m pip install torch transformers pyarrow
+python prepare_local.py examples/clips.csv --output prepared
+```
+
+The new folder contains `multi.train.parquet`, `multi.eval.parquet`,
+`inputs/*.pt` and `processor/`. The character vocabulary uses only the training
+transcripts and reserves `|` for spaces. If evaluation contains unseen characters,
+review the training coverage and normalization. Existing folders are left alone.
+
+Read one row back from the repository root to verify the labels.
+
+```python
+import pyarrow.parquet as pq
+from transformers import Wav2Vec2Processor
+
+processor = Wav2Vec2Processor.from_pretrained("prepared/processor", local_files_only=True)
+row = pq.read_table("prepared/multi.train.parquet").to_pylist()[0]
+print(row["language"], row["voice_len"], processor.decode(row["labels"], group_tokens=False))
+```
+
+The tensor paths are relative to `prepared/`. Preparing local data does not
+start a training job, download a model, or contact a logging service.
+The vocabulary is specific to your dataset. A checkpoint trained with a
+different vocabulary cannot be assumed to have a compatible CTC head.
+
+### Optional local training check
+
+With a compatible local Wav2Vec2 base checkpoint, try one step in a new
+output directory. This example targets Transformers 5.3 with PyTorch 2.10.
+It writes a model checkpoint, so reserve space for the full model. An encoder
+without a CTC head starts with a randomly initialized output layer.
+
+```sh
+python -m pip install pandas accelerate jiwer
+cd prepared
+python ../run_finetuning.py --model_name_or_path /path/to/local/base \
+  --processor_name_or_path ./processor --output_dir ./trial --use_cpu \
+  --do_train --do_eval --max_steps 1 --report_to none --save_strategy no \
+  --per_device_train_batch_size 2 --per_device_eval_batch_size 2
+```
+
+The trainer keeps full clips paired with their transcripts. If an outlier
+exceeds your memory budget, segment the recording and its transcript together.
+The evaluation here only checks the pipeline. Four synthetic clips cannot
+measure real speech recognition accuracy.
+
 ## THX
 All language preprocess comes from `xlsr-fine-tuning-week`  
 Data prepare and Model training script modified from https://github.com/maxidl/wav2vec2   
@@ -73,7 +150,7 @@ Thank you all participants for the ideas/experiments/opinions to make it happen.
 | zh-TW                  | 6402         | 56.6   | 85.08  | 29.07 |
 
 
-## Data preprocessing
+## Original Common Voice preprocessing
 
 1. normalization:  
 All normalization process packed in this repo: https://github.com/voidful/asrp  
@@ -84,9 +161,9 @@ Welcome to modify and contribute, to make normalization results better.
 2. get vocabulary list
 I download all xlsr model's vocabulary from huggingface. Merge them in character level and remove duplicates.
    
-3. run `prepare_dataset.py` for preprocessing.
+3. Run `prepare_dataset.py` with the original dataset dependencies, SciPy, SoundFile (with codec support for your files) and a vocabulary in `vocab.json`. Check any language warnings before training.
 
-## Training
+## Original distributed training settings (legacy dependencies)
 `run_finetuning.py` for model training, here is my training setting:
 
 ```shell
