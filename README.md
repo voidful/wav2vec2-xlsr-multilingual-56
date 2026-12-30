@@ -7,6 +7,8 @@ When using this model, make sure that your speech input is sampled at 16kHz.
 
 For usage: [https://huggingface.co/voidful/wav2vec2-xlsr-multilingual-56](https://huggingface.co/voidful/wav2vec2-xlsr-multilingual-56)
 
+[Examples](examples) · [Local inputs](prepare_local.py) · [Input tests](test_prepare_local.py) · [Fine-tuning](run_finetuning.py)
+
 ## Prepare two languages offline
 
 Start with [four short synthetic clips](examples/clips.csv) generated with eSpeak
